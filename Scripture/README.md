@@ -86,11 +86,15 @@ Different schools of Giomancy have their own sections.
 ## [Section 6: PowerShell](PowerShell)  
 
 ### [chaoscontrolmon](PowerShell/chaoscontrolmon.ps1)
-* This is a PowerShell script which monitors a local disk's SMART data with CrystalDiskInfo on Windows and sends a Gotify notification when it changes
-  * It expects a single argument of the CrystalDiskInfo disk number to monitor and defaults to disk 1
-  * The notification names the disk (its device path, e.g. `\\.\PHYSICALDRIVE0`, when it can be matched) and host and lists the model, serial, size, old and new health, and each SMART value that changed
+* This is a PowerShell script which monitors a local disk's SMART data on Windows and sends a Gotify notification when it changes
+  * It reads the disk with smartctl first and falls back to CrystalDiskInfo if smartctl is not installed or cannot read it (for example behind an Intel RST/VMD or RAID controller)
+  * With no arguments it auto-detects the disk; -Device takes a smartctl device and -DiskNumber a CrystalDiskInfo disk number
+  * The notification names the disk (its device path, e.g. `/dev/sda` or `\\.\PHYSICALDRIVE0`) and host and lists the model, serial, size, old and new health, and each SMART value that changed
+  * With smartctl, warnings it reports in its exit status (disk failing, attributes at or below threshold, logged errors) are tracked as well
   * If the disk cannot be read or the script hits an error, it sends a failure notification with the reason instead
-  * CrystalDiskInfo needs Administrator rights, so run it from Task Scheduler with "Run with highest privileges"
-* Example:
+  * smartctl and CrystalDiskInfo need Administrator rights, so run it from Task Scheduler with "Run with highest privileges"
+* Examples:
 
-          powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\chaoscontrolmon.ps1 -DiskNumber 1
+          powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\chaoscontrolmon.ps1
+          powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\chaoscontrolmon.ps1 -Device /dev/sdb
+          powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\chaoscontrolmon.ps1 -DiskNumber 2
