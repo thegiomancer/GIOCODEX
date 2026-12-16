@@ -2,12 +2,33 @@
 #chaoscontrolmon.ps1
 #=================================================================================================================================================
 #This PowerShell script was designed to monitor local hard disks on Windows systems and send a Gotify notification so manual review would not be needed.
-#Compatible with Windows 7 (PowerShell 2.0+), Windows 10, Windows 11, and Windows Server.
-#The script assumes CrystalDiskInfo is installed so calls to its CLI utility (DiskInfo64.exe /CopyExit) can be made to generate a SMART report for parsing.
-#It should be ran with a single argument as the disk number to monitor. For example: '.\chaoscontrolmon.ps1 -DiskNumber 0'
-#If no argument is supplied or the specified disk cannot be detected, the script defaults to disk 1.
+#Compatible with Windows 7 (PowerShell 2.0+), Windows 10, Windows 11, and Windows Server. Sending needs curl.exe, which ships with Windows 10 1803+ and Server 2019+.
+#The script reads SMART data with smartctl (smartmontools) first. If smartctl is not installed or cannot read the disk (for example a disk behind
+#an Intel RST/VMD or RAID controller), it falls back to CrystalDiskInfo's CLI utility (DiskInfo64.exe /CopyExit).
+#smartctl and CrystalDiskInfo both need Administrator rights to read disks, so the script must run as Administrator.
+#Usage:
+ #'.\chaoscontrolmon.ps1'                      Auto-detect: the first disk smartctl lists, falling back to the same physical disk in CrystalDiskInfo (else disk 1).
+ #'.\chaoscontrolmon.ps1 -Device /dev/sdb'     A smartctl device, falling back to the same physical disk in CrystalDiskInfo.
+ #'.\chaoscontrolmon.ps1 -DiskNumber 2'        CrystalDiskInfo disk 2 only, as in earlier versions (the number shown as (02) in its report).
+ #If the specified CrystalDiskInfo disk cannot be found, the script defaults to disk 1.
+#The notifications use the same layout as chaoscontrolmon.sh and chaoscontrolmon.py:
+ #When the disk changes:
+  #Title:   Disk <device path> changed for <hostname>
+  #Message: Device, Model, Serial, Size, Health (old -> new), then each changed SMART attribute (old -> new).
+ #When the script fails (on every failed run):
+  #Title:   Disk <device path> check failed for <hostname>
+  #Message: Device, then the reason for the failure.
+#With smartctl, Health is the PASSED/FAILED result, plus a CrystalDiskInfo-style percentage for NVMe disks (100 minus "Percentage Used").
+#Warnings smartctl reports in its exit status (disk failing, attributes at or below threshold, errors in the device or self-test logs)
+#are tracked as "smartctl warnings", so they are reported when they appear or change.
+#With CrystalDiskInfo, Health is its Health Status, e.g. "Good (59 %)".
+#smartctl and CrystalDiskInfo readings are kept in separate snapshot files (e.g. sda.state.txt and disk1.state.txt), so switching between them
+#starts a new snapshot instead of reporting a false change.
+#The snapshot is only updated after Gotify accepts the notification, so a change is reported again on the next run if sending fails.
 #The script is designed to be ran as Administrator and called via Task Scheduler.
 #Example Task Scheduler settings:
+ #General:
+  #Run with highest privileges
  #Action:
   #Start a program
  #Program/script:
@@ -18,18 +39,31 @@
   #C:\Storage\Scripts
 #If running directly in Powershell, you may need to first run the following command to unrestrict:
  #Set-ExecutionPolicy Unrestricted -Scope CurrentUser
+#Testing options (not needed for normal use):
+ #-Source smartctl|cdi    Use only that source.
+ #-SmartctlPath <file>    Run another smartctl program.
+ #-ReportPath <file>      Parse an existing CrystalDiskInfo report instead of running CrystalDiskInfo.
+ #-DataDir <folder>       Keep snapshots in another folder.
+ #-DryRun                 Print the notifications instead of sending them.
 #=================================================================================================================================================
 
 #=================================================================================================================================================
 #Variables
 #=================================================================================================================================================
-#Initialize the disk number variable and set to 1 by default:
+#Initialize the disk number variable and set to 1 by default, the smartctl device, plus the optional testing parameters:
 param(
-    [int]$DiskNumber = 1
+    [int]$DiskNumber = 1,
+    [string]$Device = "",
+    [ValidateSet("auto", "smartctl", "cdi")]
+    [string]$Source = "auto",
+    [string]$SmartctlPath = "",
+    [string]$ReportPath = "",
+    [string]$DataDir = "C:\ProgramData\chaoscontrolmon",
+    [switch]$DryRun
 )
 
-#This is the directory which saved snapshots are placed for comparison:
-$DataDir = "C:\ProgramData\chaoscontrolmon"
+#smartctl location to try when it is not on the PATH:
+$SmartctlDefault = "C:\Program Files\smartmontools\bin\smartctl.exe"
 
 #CrystalDiskInfo install path:
 $CDIPath = "C:\Program Files\CrystalDiskInfo"
@@ -43,131 +77,577 @@ $GotifyUrl = "notify.domain.com"
 #Gotify token:
 $GotifyToken = "H4HG0771M"
 
-#SMART attributes to monitor (matched case-insensitively against the CrystalDiskInfo report):
+#Hostname of this computer, shown in the notification title:
+$HostName = $env:COMPUTERNAME
+
+#SMART attributes to monitor (matched case-insensitively). smartctl names use underscores for ATA/SATA disks; CrystalDiskInfo names use spaces:
 $WatchAttrs = @(
+    #smartctl names:
+    "Uncorrectable_Sector_Ct"
+    "Wear_Leveling_Count"
+    "SSD_Life_Left"
+    "Percent_Lifetime_Remain"
+    "UDMA_CRC_Error_Count"
+    "Media_Wearout_Indicator"
+    "Reallocated_Sector_Ct"
+    "Reported_Uncorrect"
+    "Current_Pending_Sector"
+    "Offline_Uncorrectable"
+    #CrystalDiskInfo names:
     "Uncorrectable Sector Count"
     "Wear Leveling Count"
     "SSD Life Left"
     "Percent Lifetime Remain"
-    "Percentage Used"
-    "Media and Data Integrity Errors"
     "Ultra DMA CRC Error Count"
     "Media Wearout Indicator"
     "Reallocated Sector Count"
+    "Reallocated Sectors Count"
     "Reported Uncorrectable Errors"
     "Current Pending Sector Count"
     "Offline Uncorrectable"
+    #NVMe names (the same in both):
+    "Percentage Used"
+    "Media and Data Integrity Errors"
     "Critical Warning"
     "Available Spare"
-    "Reallocated Sectors Count"
-    "Health Status"
 )
 
-#=================================================================================================================================================
-#SMART Data Collection
-#=================================================================================================================================================
-#Specify per-device baseline file (e.g. disk1.prev.txt, disk2.prev.txt):
-$PreviousFile = Join-Path $DataDir "disk$DiskNumber.prev.txt"
+#smartctl exit status bits 2 to 7 are warnings about the disk (bits 0 and 1 mean smartctl could not run or open the disk):
+$SmartctlWarningBits = @(
+    @{ Bit = 4; Text = "a SMART command failed or returned a checksum error" }
+    @{ Bit = 8; Text = "SMART status is DISK FAILING" }
+    @{ Bit = 16; Text = "prefail attributes are at or below threshold" }
+    @{ Bit = 32; Text = "attributes were at or below threshold in the past" }
+    @{ Bit = 64; Text = "the device error log has errors" }
+    @{ Bit = 128; Text = "the self-test log has errors" }
+)
 
-#Create the directory specified if it does not yet exist else do nothing if it does exist:
-if (-not (Test-Path $DataDir)) {
-    New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+#How the disk is named in failure notifications, updated as the script learns more:
+$DeviceLabel = "(not detected)"
+$DeviceLine = "(not detected)"
+
+#Reasons why reading the disk failed, collected for the failure notification:
+$Reasons = @()
+
+#=================================================================================================================================================
+#Functions
+#=================================================================================================================================================
+#Send a Gotify notification. Returns $true if Gotify accepted it:
+#--form-string sends the text as-is, so characters like @ < ; in it are not treated specially.
+function Send-Gotify {
+    param([string]$Title, [string]$Message)
+    if ($DryRun) {
+        Write-Host "TITLE: $Title"
+        Write-Host $Message
+        return $true
+    }
+    try {
+        curl.exe -X POST -fs -o nul --retry 1 "https://${GotifyUrl}/message?token=${GotifyToken}" --form-string "title=$Title" --form-string "message=$Message" 2>&1 | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        #curl.exe is missing (Windows 7, Server 2016 and older):
+        return $false
+    }
 }
 
-#Run CrystalDiskInfo CLI from its own directory to generate the report file:
-Push-Location $CDIPath
-& $CDIExe /CopyExit | Out-Null
-Pop-Location
+#Return an error's message without the script position PowerShell sometimes appends ("At C:\...ps1:242 char:13 ..."):
+function Get-ErrorText {
+    param($ErrorRecord)
+    $Text = ($ErrorRecord.Exception.Message -split "`r?`n")[0]
+    return ($Text -replace '\s*At [A-Za-z]:\\.*$', '').Trim()
+}
 
-#Wait briefly for the file to be written:
-Start-Sleep -Seconds 5
+#Print a reason the disk could not be read and keep it for the failure notification:
+function Add-Reason {
+    param([string]$Reason)
+    Write-Host $Reason
+    $script:Reasons += $Reason
+}
 
-#Read the full report:
-$FullReport = Get-Content -Path $CDIReport
+#Report a failure to Gotify with the reason, then stop:
+function Send-Failure {
+    param([string]$Reason)
+    Write-Host "Chaoscontrolmon failed: $Reason"
+    $Title = "Disk $DeviceLabel check failed for $HostName"
+    $Message = "Device: $DeviceLine`nReason: $Reason"
+    if (-not (Send-Gotify -Title $Title -Message $Message)) {
+        Write-Host "The failure notification could not be sent to Gotify either."
+    }
+    exit 1
+}
 
-#Parse out the section for the specified disk number:
-#CrystalDiskInfo separates disks with headers like " (01) Samsung SSD 870 EVO 1TB" where (01) is the disk number:
-$InTargetDisk = $false
-$DiskData = @()
-$DiskHeader = ""
+#Run a program and return its exit code and output lines. Error output is kept as text instead of stopping the script:
+function Invoke-Program {
+    param([string]$Path, [string[]]$Arguments)
+    $Saved = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $Output = @(& $Path @Arguments 2>&1 | ForEach-Object { "$_" })
+        $Code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $Saved
+    }
+    return @{ Code = $Code; Output = $Output }
+}
 
-foreach ($Line in $FullReport) {
-    #Check for disk header lines containing the disk number in parentheses:
-    if ($Line -match "^\s*\((\d+)\)\s+(.+)$") {
-        $FoundDiskNum = [int]$Matches[1]
-        if ($FoundDiskNum -eq $DiskNumber) {
-            $InTargetDisk = $true
-            $DiskHeader = $Line.Trim()
-            $DiskData += $Line
-            continue
-        } elseif ($InTargetDisk) {
-            #Hit the next disk section, stop collecting:
-            break
+#Return the last line of output that is not blank:
+function Get-LastLine {
+    param([string[]]$Lines)
+    $Last = "(no output)"
+    foreach ($Line in $Lines) { if ($Line.Trim()) { $Last = $Line.Trim() } }
+    return $Last
+}
+
+#Return the part in square brackets, e.g. "1.00 TB" from "1,000,204,886,016 bytes [1.00 TB]":
+function Get-BracketText {
+    param([string]$Text)
+    if ($Text -match '\[([^\]]*)\]') { return $Matches[1] }
+    return $Text.Trim()
+}
+
+#A new, empty reading: one disk's details and its watched SMART attributes ("Name<TAB>Value" lines), from either source:
+function New-Reading {
+    return @{ Label = ""; Line = ""; StateName = ""; Model = ""; Serial = ""; Size = ""; Health = ""; Attrs = @() }
+}
+
+#---------------------------------------------------------------------------------------------------------------------------------------------
+#smartctl
+#---------------------------------------------------------------------------------------------------------------------------------------------
+#Find smartctl on the PATH or in its default install folder:
+function Find-Smartctl {
+    if ($SmartctlPath) { return $SmartctlPath }
+    $Found = Get-Command smartctl.exe -ErrorAction SilentlyContinue
+    if ($Found) { return @($Found)[0].Path }
+    if (Test-Path $SmartctlDefault) { return $SmartctlDefault }
+    return ""
+}
+
+#Use the first device 'smartctl --scan' lists:
+function Get-SmartctlDevice {
+    param([string]$Exe)
+    $Result = Invoke-Program -Path $Exe -Arguments @("--scan")
+    foreach ($Line in $Result.Output) {
+        if ($Line -match '^(/dev/\S+)') { return $Matches[1] }
+    }
+    return ""
+}
+
+#Read a disk with 'smartctl -a'. Returns a reading, or $null with the reason added:
+function Read-Smartctl {
+    param([string]$Exe, [string]$Dev, [string]$Pattern)
+    $Result = Invoke-Program -Path $Exe -Arguments @("-a", $Dev)
+    $Code = $Result.Code
+    #smartctl exit code bits 0 and 1 mean a command line error or that the device could not be opened:
+    if ($Code -band 3) {
+        Add-Reason "smartctl could not read $Dev (exit code $Code): $(Get-LastLine $Result.Output)"
+        return $null
+    }
+    $R = New-Reading
+    $R.Label = $Dev
+    $R.Line = $Dev
+    $R.StateName = ($Dev -replace '^.*/', '') + ".state.txt"
+    $PercentageUsed = $null
+    foreach ($Line in $Result.Output) {
+        $Low = $Line.ToLower()
+        $Colon = $Line.IndexOf(":")
+        $Value = ""
+        if ($Colon -ge 0) { $Value = $Line.Substring($Colon + 1).Trim() }
+        if ((-not $R.Model) -and ($Low -match '^(model number|device model|product):')) {
+            $R.Model = $Value
+        } elseif ((-not $R.Serial) -and $Low.StartsWith("serial number:")) {
+            $R.Serial = $Value
+        } elseif ($Low.StartsWith("total nvm capacity:") -or $Low.StartsWith("user capacity:")) {
+            $R.Size = Get-BracketText $Value
+        } elseif ((-not $R.Size) -and $Low.StartsWith("namespace 1 size/capacity:")) {
+            $R.Size = Get-BracketText $Value
+        } elseif ($Low.StartsWith("smart overall-health self-assessment test result:") -or $Low.StartsWith("smart health status:")) {
+            $R.Health = $Value
+        } else {
+            $F = @($Line.Trim() -split '\s+')
+            #ATA/SATA attribute row, e.g. "  5 Reallocated_Sector_Ct 0x0033 100 100 010 Pre-fail Always - 0", shown as "100 (raw 0)":
+            if ($F.Count -ge 10 -and $F[0] -match '^\d+$' -and $F[2] -match '^0x[0-9a-fA-F]+$') {
+                if ($F[1] -match $Pattern) {
+                    $R.Attrs += ($F[1] + "`t" + [int]$F[3] + " (raw " + ($F[9..($F.Count - 1)] -join " ") + ")")
+                }
+            #NVMe line, e.g. "Percentage Used: 41%", shown as "41" (percent signs dropped, hex such as 0x00 shown as decimal):
+            } elseif ($Colon -gt 0 -and $Line -notmatch '^\s') {
+                $Name = $Line.Substring(0, $Colon).Trim()
+                if ($Name -match $Pattern) {
+                    $V = $Value -replace '%$', ''
+                    if ($V -match '^0x[0-9a-fA-F]+$') { $V = "" + [Convert]::ToUInt64($V.Substring(2), 16) }
+                    $R.Attrs += ($Name + "`t" + $V)
+                    if ($Name -eq "Percentage Used" -and $V -match '^\d+$') { $PercentageUsed = [int]$V }
+                }
+            }
         }
     }
-    if ($InTargetDisk) {
-        $DiskData += $Line
+    if ((-not $R.Health) -and $R.Attrs.Count -eq 0) {
+        Add-Reason "smartctl returned no SMART health result or watched attributes for $Dev (exit code $Code)."
+        return $null
     }
+    #CrystalDiskInfo-style health percentage for NVMe disks: 100 minus Percentage Used (never below 0):
+    if ($R.Health -and $PercentageUsed -ne $null) {
+        $R.Health = "$($R.Health) ($([Math]::Max(0, 100 - $PercentageUsed)) %)"
+    }
+    #Bits 2 to 7 are warnings about the disk, kept as one "smartctl warnings" value:
+    $Warnings = @()
+    foreach ($Bit in $SmartctlWarningBits) {
+        if ($Code -band $Bit.Bit) { $Warnings += $Bit.Text }
+    }
+    if ($Warnings.Count -gt 0) {
+        $R.Attrs += ("smartctl warnings`t" + ($Warnings -join "; "))
+    }
+    return $R
 }
 
-#Build regex pattern from the watch list:
-$Pattern = ($WatchAttrs | ForEach-Object { [regex]::Escape($_) }) -join '|'
-
-#Filter to only the watched attributes:
-$Current = $DiskData | Where-Object { $_ -match $Pattern }
-
-#If no data was found for the specified disk and it was not disk 1, fall back to disk 1:
-if (-not $Current -and $DiskNumber -ne 1) {
-    $DiskNumber = 1
-    $PreviousFile = Join-Path $DataDir "disk$DiskNumber.prev.txt"
-    $InTargetDisk = $false
-    $DiskData = @()
-    $DiskHeader = ""
-
-    foreach ($Line in $FullReport) {
-        if ($Line -match "^\s*\((\d+)\)\s+(.+)$") {
-            $FoundDiskNum = [int]$Matches[1]
-            if ($FoundDiskNum -eq $DiskNumber) {
-                $InTargetDisk = $true
-                $DiskHeader = $Line.Trim()
-                $DiskData += $Line
-                continue
-            } elseif ($InTargetDisk) {
+#---------------------------------------------------------------------------------------------------------------------------------------------
+#CrystalDiskInfo
+#---------------------------------------------------------------------------------------------------------------------------------------------
+#Return the lines of one disk's section of the CrystalDiskInfo report:
+#Disk sections start with a header like " (01) Samsung SSD 870 EVO 1TB" directly below a line of dashes.
+#The Disk List near the top of the report uses the same "(01)" format but is not below a line of dashes, so it is skipped.
+function Get-DiskSection {
+    param([string[]]$Report, [int]$Number)
+    $Section = @()
+    $InTarget = $false
+    $PrevLine = ""
+    foreach ($Line in $Report) {
+        if (($PrevLine -match '^-{10,}\s*$') -and ($Line -match '^\s*\((\d+)\)\s+(.+)$')) {
+            if ([int]$Matches[1] -eq $Number) {
+                $InTarget = $true
+            } elseif ($InTarget) {
+                #Hit the next disk section, stop collecting:
                 break
             }
         }
-        if ($InTargetDisk) {
-            $DiskData += $Line
+        if ($InTarget) {
+            $Section += $Line
+        }
+        $PrevLine = $Line
+    }
+    return ,$Section
+}
+
+#Return the CrystalDiskInfo disk numbers in the report:
+function Get-DiskNumbers {
+    param([string[]]$Report)
+    $Numbers = @()
+    $PrevLine = ""
+    foreach ($Line in $Report) {
+        if (($PrevLine -match '^-{10,}\s*$') -and ($Line -match '^\s*\((\d+)\)\s+(.+)$')) {
+            $Numbers += [int]$Matches[1]
+        }
+        $PrevLine = $Line
+    }
+    return ,$Numbers
+}
+
+#Return the value of an information line such as "   Serial Number : S6PxxxxxxxxxxX":
+function Get-InfoValue {
+    param([string[]]$Section, [string]$Name)
+    foreach ($Line in $Section) {
+        if ($Line -match ('^\s*' + [regex]::Escape($Name) + '\s*:\s*(.*)$')) {
+            return $Matches[1].Trim()
+        }
+    }
+    return ""
+}
+
+#Reduce a serial number or model name to upper-case letters and digits so different formats can be compared:
+function Get-CompareKey {
+    param([string]$Text)
+    if (-not $Text) { return "" }
+    return ($Text -replace '[^A-Za-z0-9]', '').ToUpper()
+}
+
+#List the disks Windows knows about (Get-WmiObject does not exist in PowerShell 7, and Get-CimInstance does not exist in PowerShell 2.0, so try both):
+function Get-WindowsDrives {
+    try {
+        return @(Get-WmiObject Win32_DiskDrive -ErrorAction Stop)
+    } catch {
+        try { return @(Get-CimInstance Win32_DiskDrive -ErrorAction Stop) } catch { return @() }
+    }
+}
+
+#Find the Windows device path (e.g. \\.\PHYSICALDRIVE0) for a disk, first by serial number and then by model name:
+#Returns an empty string if no single disk matches, in which case the CrystalDiskInfo disk number is used instead.
+function Get-DevicePath {
+    param([string]$Model, [string]$Serial, $Drives)
+    $SerialKey = Get-CompareKey $Serial
+    if ($SerialKey) {
+        $BySerial = @($Drives | Where-Object { (Get-CompareKey $_.SerialNumber) -eq $SerialKey })
+        if ($BySerial.Count -eq 1) { return $BySerial[0].DeviceID }
+    }
+    $ModelKey = Get-CompareKey $Model
+    if ($ModelKey) {
+        $ByModel = @($Drives | Where-Object { (Get-CompareKey $_.Model).Contains($ModelKey) })
+        if ($ByModel.Count -eq 1) { return $ByModel[0].DeviceID }
+    }
+    return ""
+}
+
+#Read one disk from CrystalDiskInfo. Returns a reading, or $null with the reason added.
+#If WantedDrive is 0 or more (from a smartctl device like /dev/sdb = PhysicalDrive1), use the CrystalDiskInfo disk on that physical drive:
+function Read-CrystalDiskInfo {
+    param([int]$Number, [int]$WantedDrive, [string]$Pattern)
+    $Report = $CDIReport
+    if ($ReportPath) {
+        $Report = $ReportPath
+        if (-not (Test-Path $Report)) {
+            Add-Reason "The CrystalDiskInfo report $Report does not exist."
+            return $null
+        }
+    } else {
+        if (-not (Test-Path $CDIExe)) {
+            Add-Reason "CrystalDiskInfo was not found at $CDIExe."
+            return $null
+        }
+        $ReportTimeBefore = $null
+        if (Test-Path $Report) { $ReportTimeBefore = (Get-Item $Report).LastWriteTime }
+        #Run CrystalDiskInfo CLI from its own directory to generate the report file:
+        Push-Location $CDIPath
+        try {
+            & $CDIExe /CopyExit | Out-Null
+        } catch {
+            Pop-Location
+            Add-Reason ("CrystalDiskInfo could not be started (it needs Administrator rights): " + (Get-ErrorText $_))
+            return $null
+        }
+        Pop-Location
+        #Wait briefly for the file to be written:
+        Start-Sleep -Seconds 5
+        #If CrystalDiskInfo did not write a new report, the one on disk is old, so do not use it:
+        if (-not (Test-Path $Report)) {
+            Add-Reason "CrystalDiskInfo did not write a report to $Report."
+            return $null
+        }
+        if ($ReportTimeBefore -and ((Get-Item $Report).LastWriteTime -eq $ReportTimeBefore)) {
+            Add-Reason "CrystalDiskInfo did not write a new report to $Report (the existing one is from $ReportTimeBefore)."
+            return $null
         }
     }
 
-    $Current = $DiskData | Where-Object { $_ -match $Pattern }
-}
+    $FullReport = Get-Content -Path $Report
+    $Drives = Get-WindowsDrives
 
-#If the previous file does not exist, this is identified as the first run so a snapshot is taken and the script exits:
-if (-not (Test-Path $PreviousFile)) {
-    $Current | Out-File -FilePath $PreviousFile -Encoding UTF8
-    exit 0
+    #If a physical drive was asked for, find the CrystalDiskInfo disk on it:
+    if ($WantedDrive -ge 0) {
+        foreach ($N in (Get-DiskNumbers -Report $FullReport)) {
+            $S = Get-DiskSection -Report $FullReport -Number $N
+            $P = Get-DevicePath -Model (Get-InfoValue -Section $S -Name "Model") -Serial (Get-InfoValue -Section $S -Name "Serial Number") -Drives $Drives
+            if ($P -and ($P.ToUpper() -eq "\\.\PHYSICALDRIVE$WantedDrive")) {
+                $Number = $N
+                break
+            }
+        }
+    }
+
+    #Parse out the section for the disk number, falling back to disk 1 if it is not in the report:
+    $DiskData = Get-DiskSection -Report $FullReport -Number $Number
+    if ($DiskData.Count -eq 0 -and $Number -ne 1) {
+        $Number = 1
+        $DiskData = Get-DiskSection -Report $FullReport -Number $Number
+    }
+    if ($DiskData.Count -eq 0) {
+        Add-Reason "Disk $Number was not found in the CrystalDiskInfo report $Report."
+        return $null
+    }
+
+    $R = New-Reading
+    $R.Model = Get-InfoValue -Section $DiskData -Name "Model"
+    $R.Serial = Get-InfoValue -Section $DiskData -Name "Serial Number"
+    #Disk Size can carry extra figures in parentheses, e.g. "1000.2 GB (8.4/137.4/1000.2/1000.2)", so keep only the size itself:
+    $R.Size = (Get-InfoValue -Section $DiskData -Name "Disk Size") -replace '\s*\(.*\)\s*$', ''
+    $R.Health = Get-InfoValue -Section $DiskData -Name "Health Status"
+    $R.StateName = "disk$Number.state.txt"
+    #Find the device path, falling back to the CrystalDiskInfo disk number:
+    $Path = Get-DevicePath -Model $R.Model -Serial $R.Serial -Drives $Drives
+    if ($Path) {
+        $R.Label = $Path
+        $R.Line = "$Path (CrystalDiskInfo disk $Number)"
+    } else {
+        $R.Label = "$Number"
+        $R.Line = "CrystalDiskInfo disk $Number"
+    }
+
+    #Watched SMART attributes. Raw values are converted from hexadecimal to decimal so they read the same as the smartctl output:
+    #ATA/SATA rows look like "05 100 100 _10 000000000000 Reallocated Sectors Count" and are shown as "100 (raw 0)".
+    #NVMe rows look like "05 000000000029 Percentage Used" and are shown as "41".
+    foreach ($Line in $DiskData) {
+        $Name = ""
+        $Value = ""
+        if ($Line -match '^([0-9A-F]{2})\s+([_0-9]{1,3})\s+([_0-9]{1,3})\s+([_0-9]{1,3})\s+([0-9A-F]{8,16})\s+(.+?)\s*$') {
+            $Name = $Matches[6]
+            $Cur = $Matches[2] -replace '_', ''
+            if (-not $Cur) { $Cur = "0" }
+            $Value = "" + [int]$Cur + " (raw " + [Convert]::ToUInt64($Matches[5], 16) + ")"
+        } elseif ($Line -match '^([0-9A-F]{2})\s+([0-9A-F]{8,16})\s+(.+?)\s*$') {
+            $Name = $Matches[3]
+            $Value = "" + [Convert]::ToUInt64($Matches[2], 16)
+        }
+        if ($Name -and ($Name -match $Pattern)) {
+            $R.Attrs += ($Name + "`t" + $Value)
+        }
+    }
+    return $R
 }
 
 #=================================================================================================================================================
-#Comparison and Notification
+#Main
 #=================================================================================================================================================
-#Compare current SMART data against previous baseline:
-$Previous = Get-Content -Path $PreviousFile
+#Any unexpected error stops the script and is reported to Gotify:
+$ErrorActionPreference = "Stop"
+try {
+    #=============================================================================================================================================
+    #SMART Data Collection
+    #=============================================================================================================================================
+    #Build regex pattern from the watch list:
+    $Pattern = ($WatchAttrs | ForEach-Object { [regex]::Escape($_) }) -join '|'
 
-#If the identified parameters in the previous snapshot and the current snapshot are not the same:
-$Diff = Compare-Object -ReferenceObject $Previous -DifferenceObject $Current
-if ($Diff) {
-    #Format the differences into a readable string:
-    $DiffMsg = ($Diff | ForEach-Object {
-        $Indicator = $(if ($_.SideIndicator -eq "=>") { "[NEW]" } else { "[OLD]" })
-        "$Indicator $($_.InputObject)"
-    }) -join "`n"
+    #-DiskNumber on its own means a CrystalDiskInfo disk, as in earlier versions, so smartctl is skipped:
+    if ($PSBoundParameters.ContainsKey("DiskNumber") -and (-not $Device) -and $Source -eq "auto") {
+        $Source = "cdi"
+    }
 
-    #Update baseline with new snapshot:
-    $Current | Out-File -FilePath $PreviousFile -Encoding UTF8
+    #smartctl first:
+    $Reading = $null
+    if ($Source -eq "auto" -or $Source -eq "smartctl") {
+        $Smartctl = Find-Smartctl
+        if ($Smartctl) {
+            if (-not $Device) { $Device = Get-SmartctlDevice -Exe $Smartctl }
+            if ($Device) {
+                $DeviceLabel = $Device
+                $DeviceLine = $Device
+                $Reading = Read-Smartctl -Exe $Smartctl -Dev $Device -Pattern $Pattern
+            } else {
+                Add-Reason "smartctl did not find any disks."
+            }
+        } else {
+            Add-Reason "smartctl was not found."
+        }
+    }
 
-    #Send Gotify notification with the diff:
-    curl.exe -X POST -fs -o nul --retry 1 "https://${GotifyUrl}/message?token=${GotifyToken}" -F "title=Chaoscontrolmon: Disk ${DiskNumber} changed (${DiskHeader})" -F "message=${DiffMsg}" 2>&1 | Out-Null
+    #Then CrystalDiskInfo:
+    if ((-not $Reading) -and ($Source -eq "auto" -or $Source -eq "cdi")) {
+        if ($Source -eq "auto") { Write-Host "Falling back to CrystalDiskInfo." }
+        #If the smartctl device was /dev/sdX, look for the same physical drive (sda = PhysicalDrive0) in CrystalDiskInfo:
+        $WantedDrive = -1
+        if ((-not $PSBoundParameters.ContainsKey("DiskNumber")) -and ($Device -match '^/dev/sd([a-z])$')) {
+            $WantedDrive = [int][char]$Matches[1] - [int][char]'a'
+        }
+        if ($DeviceLabel -eq "(not detected)") {
+            $DeviceLabel = "$DiskNumber"
+            $DeviceLine = "CrystalDiskInfo disk $DiskNumber"
+        } else {
+            $DeviceLine = "$DeviceLabel (CrystalDiskInfo disk $DiskNumber)"
+        }
+        $Reading = Read-CrystalDiskInfo -Number $DiskNumber -WantedDrive $WantedDrive -Pattern $Pattern
+    }
+
+    #If neither source could read the disk, stop here rather than saving an empty snapshot (one reason per line):
+    if (-not $Reading) {
+        $Reason = $Reasons -join "`n"
+        if (-not $Reason) { $Reason = "No SMART data could be read." }
+        Send-Failure $Reason
+    }
+    $DeviceLabel = $Reading.Label
+    $DeviceLine = $Reading.Line
+
+    #Create the directory specified if it does not yet exist else do nothing if it does exist:
+    if (-not (Test-Path $DataDir)) {
+        New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+    }
+
+    #Current snapshot: the health status first, then the watched attributes (and any smartctl warnings):
+    $Current = @("Health`t$($Reading.Health)") + $Reading.Attrs
+    $Health = $Reading.Health
+
+    #Per-disk snapshot file (e.g. sda.state.txt for smartctl, disk1.state.txt for CrystalDiskInfo):
+    $StateFile = Join-Path $DataDir $Reading.StateName
+
+    #If the snapshot file does not exist, this is identified as the first run so a snapshot is taken and the script exits:
+    if (-not (Test-Path $StateFile)) {
+        $Current | Out-File -FilePath $StateFile -Encoding UTF8
+        exit 0
+    }
+
+    #=============================================================================================================================================
+    #Comparison and Notification
+    #=============================================================================================================================================
+    #Load the previous snapshot into a lookup table, keeping its order:
+    $PrevValues = @{}
+    $PrevOrder = @()
+    foreach ($Line in (Get-Content -Path $StateFile)) {
+        $Parts = $Line.Split("`t", 2)
+        if ($Parts.Count -eq 2) {
+            $PrevValues[$Parts[0]] = $Parts[1]
+            $PrevOrder += $Parts[0]
+        }
+    }
+
+    #Load the current snapshot the same way:
+    $CurValues = @{}
+    $CurOrder = @()
+    foreach ($Line in $Current) {
+        $Parts = $Line.Split("`t", 2)
+        $CurValues[$Parts[0]] = $Parts[1]
+        $CurOrder += $Parts[0]
+    }
+
+    #List every watched attribute whose value changed, appeared, or disappeared:
+    $Changes = @()
+    foreach ($Name in $CurOrder) {
+        if ($Name -eq "Health") { continue }
+        if (-not $PrevValues.ContainsKey($Name)) {
+            $Changes += "${Name}: (none) -> $($CurValues[$Name])"
+        } elseif ($PrevValues[$Name] -ne $CurValues[$Name]) {
+            $Changes += "${Name}: $($PrevValues[$Name]) -> $($CurValues[$Name])"
+        }
+    }
+    foreach ($Name in $PrevOrder) {
+        if ($Name -eq "Health") { continue }
+        if (-not $CurValues.ContainsKey($Name)) {
+            $Changes += "${Name}: $($PrevValues[$Name]) -> (none)"
+        }
+    }
+
+    #Health status, old and new:
+    $PrevHealth = $PrevValues["Health"]
+    $HealthChanged = ($PrevHealth -ne $Health)
+
+    #If the health status or any watched attribute changed:
+    if ($HealthChanged -or $Changes.Count -gt 0) {
+        if ($HealthChanged) {
+            $HealthLine = "Health: $PrevHealth -> $Health"
+        } else {
+            $HealthLine = "Health: $Health (no change)"
+        }
+        if ($Changes.Count -gt 0) {
+            $ChangeBlock = "Changed attributes:`n" + ($Changes -join "`n")
+        } else {
+            $ChangeBlock = "Changed attributes: none"
+        }
+
+        #Format the notification:
+        $Title = "Disk $DeviceLabel changed for $HostName"
+        $Message = (@(
+            "Device: $DeviceLine"
+            "Model: $($Reading.Model)"
+            "Serial: $($Reading.Serial)"
+            "Size: $($Reading.Size)"
+            $HealthLine
+            ""
+            $ChangeBlock
+        ) -join "`n")
+
+        #Send the notification, and only then update the snapshot, so the change is reported again next run if sending fails:
+        if (Send-Gotify -Title $Title -Message $Message) {
+            $Current | Out-File -FilePath $StateFile -Encoding UTF8
+        } else {
+            Write-Host "Chaoscontrolmon: the change notification could not be sent to Gotify. The snapshot was not updated, so it will be sent again next run."
+            exit 1
+        }
+    }
+} catch {
+    Send-Failure ("Unexpected error: " + (Get-ErrorText $_))
 }

@@ -24,6 +24,19 @@ Different schools of Giomancy have their own sections.
           sudo python GioRenamer.py jpg
           
 
+### [chaoscontrolmon](Python/chaoscontrolmon.py)
+* This is a Python script which monitors a local disk's SMART data on Windows or Linux and sends a Gotify notification when it changes
+  * It reads the disk with smartctl first and, on Windows, falls back to CrystalDiskInfo if smartctl cannot read it
+  * The notification names the disk and host and lists the model, serial, size, old and new health, and each SMART value that changed
+  * If the disk cannot be read or the script hits an error, it sends a failure notification with the reason instead
+  * Without Administrator or root rights it runs itself again with them (UAC prompt or sudo), so schedule it with those rights already
+  * It uses the same layout and snapshot files as the PowerShell and Bash versions, so schedule only one of them per machine
+* Examples:
+
+          sudo python3 chaoscontrolmon.py /dev/sda
+          python chaoscontrolmon.py 1
+          0 * * * * root python3 /home/user/chaoscontrolmon.py /dev/nvme0n1
+
 <br>
 
 ## [Section 2: Batch](Batch)  
@@ -37,6 +50,18 @@ Different schools of Giomancy have their own sections.
 
 ### [rsync](Bash/rsync.sh)
 * Pre-populated rsync for syncing stuff between servers
+
+### [chaoscontrolmon](Bash/chaoscontrolmon.sh)
+* This is a Bash script which monitors a local disk's SMART data with smartctl on Linux and sends a Gotify notification when it changes
+  * It expects a single argument of the device to monitor and auto-detects one (NVMe, then SATA SSD, then HDD) if none is given
+  * The notification names the disk and host and lists the model, serial, size, old and new health, and each SMART value that changed
+  * Warnings smartctl reports in its exit status (disk failing, attributes at or below threshold, logged errors) are tracked as well
+  * If the disk cannot be read or the script hits an error, it sends a failure notification with the reason instead
+  * It needs smartmontools and root, so it is best called from root's cron
+* Examples:
+
+          sudo bash chaoscontrolmon.sh /dev/sda
+          0 * * * * root /home/user/chaoscontrolmon.sh /dev/nvme0n1
 
 <br>
 
@@ -55,3 +80,21 @@ Different schools of Giomancy have their own sections.
 ### [Robocopy](Scripture/CMD/Robocopy.cmd)
 * Windows CLI using robocopy to selectively sync files between drives and NAS on Windows
    * The parameters have been optimized for best compatibility with Windows 7 and Unraid which handle attribute and security issues
+
+<br>
+
+## [Section 6: PowerShell](PowerShell)  
+
+### [chaoscontrolmon](PowerShell/chaoscontrolmon.ps1)
+* This is a PowerShell script which monitors a local disk's SMART data on Windows and sends a Gotify notification when it changes
+  * It reads the disk with smartctl first and falls back to CrystalDiskInfo if smartctl is not installed or cannot read it (for example behind an Intel RST/VMD or RAID controller)
+  * With no arguments it auto-detects the disk; -Device takes a smartctl device and -DiskNumber a CrystalDiskInfo disk number
+  * The notification names the disk (its device path, e.g. `/dev/sda` or `\\.\PHYSICALDRIVE0`) and host and lists the model, serial, size, old and new health, and each SMART value that changed
+  * With smartctl, warnings it reports in its exit status (disk failing, attributes at or below threshold, logged errors) are tracked as well
+  * If the disk cannot be read or the script hits an error, it sends a failure notification with the reason instead
+  * smartctl and CrystalDiskInfo need Administrator rights, so run it from Task Scheduler with "Run with highest privileges"
+* Examples:
+
+          powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\chaoscontrolmon.ps1
+          powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\chaoscontrolmon.ps1 -Device /dev/sdb
+          powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\chaoscontrolmon.ps1 -DiskNumber 2
