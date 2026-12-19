@@ -63,6 +63,21 @@ Different schools of Giomancy have their own sections.
           sudo bash chaoscontrolmon.sh /dev/sda
           0 * * * * root /home/user/chaoscontrolmon.sh /dev/nvme0n1
 
+### [jiuweihui](Bash/jiuweihui.sh)
+* This is a Bash script which takes a daily snapshot of every open Firefox tab and a backup of the Firefox bookmarks on Linux, so a bad session restore or lost bookmarks can be recovered from later
+  * It is the Linux version of the PowerShell jiuweihui and writes the same files in the same year/month folder layout
+  * Each run saves a copy of Firefox's session file (restorable into Firefox) and a tab list as text and as HTML with clickable links, including recently closed tabs and windows
+  * It also saves the current bookmarks as a standard bookmarks HTML file and copies Firefox's newest automatic bookmark backup
+  * It only reads Firefox's files and never touches Firefox or its profile; the profile is found from profiles.ini (regular, Snap or Flatpak installs)
+  * If Firefox is running and its history is more than 2 hours newer than its session file, it sends a Gotify notification, because tabs opened since then would be lost on a crash or bad restore
+  * If the tab snapshot or the bookmark backup fails, it writes a FAILED log next to the backups and sends a failure notification with the reason
+  * It needs python3 (standard library only), curl and pgrep, runs as the Firefox user (not root), and keeps session copies for 90 days
+* Examples:
+
+          bash jiuweihui.sh
+          bash jiuweihui.sh --profile /home/user/.mozilla/firefox/abcd1234.default-release
+          0 12 * * * /home/user/jiuweihui.sh > "/home/user/Backups/Firefox/Firefox Tab Backups/debug.log" 2>&1
+
 <br>
 
 ## [Section 4: JavaScript](JavaScript)  
@@ -98,3 +113,19 @@ Different schools of Giomancy have their own sections.
           powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\chaoscontrolmon.ps1
           powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\chaoscontrolmon.ps1 -Device /dev/sdb
           powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\chaoscontrolmon.ps1 -DiskNumber 2
+
+### [jiuweihui](PowerShell/jiuweihui.ps1)
+* This is a PowerShell script which takes a daily snapshot of every open Firefox tab and a backup of the Firefox bookmarks on Windows, so a bad session restore or lost bookmarks can be recovered from later
+  * Each run saves a copy of Firefox's session file (restorable into Firefox) and a tab list as text and as HTML with clickable links, including recently closed tabs and windows
+  * It also saves the current bookmarks as a standard bookmarks HTML file (read with Windows' built-in SQLite, so nothing to install) and copies Firefox's newest automatic bookmark backup
+  * It only reads Firefox's files and never touches Firefox or its profile; the profile is found from profiles.ini
+  * If Firefox is running and its history is more than 2 hours newer than its session file, it sends a Gotify notification, because tabs opened since then would be lost on a crash or bad restore
+  * If the tab snapshot or the bookmark backup fails, it writes a FAILED log next to the backups and sends a failure notification with the reason
+  * It needs no Administrator rights; run it from Task Scheduler as the Firefox user, daily, with "Run task as soon as possible after a scheduled start is missed"
+  * Session copies are kept for 90 days; tab lists and bookmark backups are kept forever
+  * The header of the script explains how to restore tabs and bookmarks from the backups
+* Examples:
+
+          powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\jiuweihui.ps1
+          powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\jiuweihui.ps1 -StaleHours 4
+          powershell.exe -ExecutionPolicy Bypass -File C:\Scripts\jiuweihui.ps1 -ProfileDir "$env:APPDATA\Mozilla\Firefox\Profiles\abcd1234.default-release"
