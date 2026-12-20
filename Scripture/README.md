@@ -85,7 +85,7 @@ Different schools of Giomancy have their own sections.
   * It reports any increase in the ECC error, remapped row (spare memory) and retired page counters, or a pending/failed remap flag
   * It stays silent when nothing is new, and only saves its state after Gotify accepts the notification, so a missed notification is sent again on the next run
   * The header records why ECC was left off on the card it was written for, what that gives up, and how to turn ECC on or off
-  * It needs nvidia-smi, curl, sha256sum, awk and grep, runs as root, and is meant to run once a day (cron or the Unraid User Scripts plugin); on Unraid point its data folder at the flash drive
+  * It needs nvidia-smi, curl, sha256sum, awk and grep, runs as root, is meant to run once a day (cron or the Unraid User Scripts plugin), and keeps its two small state files in /tmp only
 * Examples:
 
           sudo bash gpuHealthMonitor-Gotify.sh

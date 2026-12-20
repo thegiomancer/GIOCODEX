@@ -9,7 +9,7 @@
  #Memory related Xid codes get their own title: 48 double bit ECC error, 63 a memory row was swapped to a spare row, 64 that swap failed,
  #92 high single bit ECC error rate, 94/95 contained/uncontained memory error, 140 ECC unrecovered error, 171/172 DRAM/SRAM detail.
  #Any increase in the ECC error, Remapped Rows (rows swapped to spare memory) or Retired Pages counters, or a Pending/Failure/Repair flag.
-#It is silent when nothing new is found. The saved state is only updated after Gotify accepts the notification, so a finding is sent again on
+#It is silent when nothing new is found. It keeps two small state files in /tmp (nothing on disk across reboots) so that "new" means new. The saved state is only updated after Gotify accepts the notification, so a finding is sent again on
 #the next run if sending fails.
 #The script is designed to be ran as root once a day, for example from cron or the Unraid User Scripts plugin ("Scheduled Daily").
 #It needs nvidia-smi (NVIDIA driver), curl, sha256sum, awk and grep.
@@ -57,9 +57,10 @@ GOTIFY_URL="notify.domain.com"
 #Gotify token:
 GOTIFY_TOKEN="H4HG0771M"
 
-#Folder for the saved state (lines already reported, last counter values). On Unraid use a folder on the flash drive, for example
-#/boot/config/gpuhealthmon, because /var/lib is in RAM there and is emptied at every reboot:
-DATA_DIR="${GHM_DATA_DIR:-/var/lib/gpuhealthmon}"
+#Folder for the small state files (lines already reported, last counter values). It only needs to live until the next reboot,
+#because the kernel log starts fresh at reboot too, so the default is /tmp (RAM on Unraid and on most current Linux systems).
+#After a reboot, a card counter that is already above 0 is reported once more, which doubles as a reminder:
+DATA_DIR="${GHM_DATA_DIR:-/tmp/gpuhealthmon}"
 #The nvidia-smi command:
 NVSMI="${GHM_NVSMI:-nvidia-smi}"
 #Kernel log files to search:
