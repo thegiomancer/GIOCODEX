@@ -78,6 +78,20 @@ Different schools of Giomancy have their own sections.
           bash jiuweihui.sh --profile /home/user/.mozilla/firefox/abcd1234.default-release
           0 12 * * * /home/user/jiuweihui.sh > "/home/user/Backups/Firefox/Firefox Tab Backups/debug.log" 2>&1
 
+### [paseoLaunchHotkeyScript](Bash/paseoLaunchHotkeyScript.sh)
+* This is a Bash script which lets one key toggle the Paseo desktop app on KDE Plasma 5 (X11), the way a drop-down terminal like Yakuake works
+  * If Paseo has no window it launches it, if Paseo is focused it minimizes it, and otherwise it restores Paseo and brings it to the front
+  * It stops the key from opening a new copy of Paseo on every press, which is what a plain launch shortcut does
+  * It finds the window by its class among the windows KWin manages, including minimized ones
+  * Minimizing and raising are done by a small one-off KWin script sent over D-Bus, so nothing extra (xdotool, wmctrl) has to be installed
+  * If Paseo is running with no window (for example hidden in the tray) it shows a popup instead of starting a second copy
+  * The Paseo launcher, process and window class are variables at the top; the header explains how to look them up with xprop
+  * It needs xprop, dbus-send and pgrep, and was tested on Debian 12 with Plasma 5.27; Plasma 6 changed KWin's script API, so it needs edits there
+  * Bind it in System Settings > Shortcuts > Add New > Command or Script, and remove any shortcut that launches Paseo directly
+* Example:
+
+          bash paseoLaunchHotkeyScript.sh
+
 <br>
 
 ## [Section 4: JavaScript](JavaScript)  
