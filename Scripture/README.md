@@ -78,6 +78,20 @@ Different schools of Giomancy have their own sections.
           bash jiuweihui.sh --profile /home/user/.mozilla/firefox/abcd1234.default-release
           0 12 * * * /home/user/jiuweihui.sh > "/home/user/Backups/Firefox/Firefox Tab Backups/debug.log" 2>&1
 
+### [gpuHealthMonitor-Gotify](Bash/gpuHealthMonitor-Gotify.sh)
+* This is a Bash script which watches an NVIDIA GPU on Linux for hardware and driver trouble and sends a Gotify notification when something new shows up, since NVIDIA cards have no smartctl
+  * It alerts when the GPU stops answering (nvidia-smi fails or lists no GPU)
+  * It reports new NVIDIA driver error lines from the kernel log (Xid codes, "fallen off the bus"), each line once, and flags memory related Xids (for example 48 double bit ECC error, 63 a memory row swapped to a spare row, 64 that swap failed) with their own title
+  * It reports any increase in the ECC error, remapped row (spare memory) and retired page counters, or a pending/failed remap flag
+  * It stays silent when nothing is new, and only saves its state after Gotify accepts the notification, so a missed notification is sent again on the next run
+  * The header records why ECC was left off on the card it was written for, what that gives up, and how to turn ECC on or off
+  * It needs nvidia-smi, curl, sha256sum, awk and grep, runs as root, and is meant to run once a day (cron or the Unraid User Scripts plugin); on Unraid point its data folder at the flash drive
+* Examples:
+
+          sudo bash gpuHealthMonitor-Gotify.sh
+          GHM_DRY_RUN=1 bash gpuHealthMonitor-Gotify.sh
+          0 7 * * * root /home/user/gpuHealthMonitor-Gotify.sh
+
 ### [paseoLaunchHotkeyScript](Bash/paseoLaunchHotkeyScript.sh)
 * This is a Bash script which lets one key toggle the Paseo desktop app on KDE Plasma 5 (X11), the way a drop-down terminal like Yakuake works
   * If Paseo has no window it launches it, if Paseo is focused it minimizes it, and otherwise it restores Paseo and brings it to the front
