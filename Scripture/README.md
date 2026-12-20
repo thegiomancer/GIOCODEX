@@ -99,7 +99,7 @@ Different schools of Giomancy have their own sections.
   * The logout notification is sent on logout, exit or a dropped connection (once sshd notices it) and adds how long the session lasted
   * Every notification also lists the SSH sessions open right now, and a login and its logout share the same client port, so they can be paired up
   * Failed logins send nothing, and the script is added to PAM as optional, so a failure in it can never block a login
-  * Set the Gotify base URL and app token at the top, make it root-only (chmod 700), then add one line to /etc/pam.d/sshd; it needs curl and runs as root
+  * Set the Gotify base URL and app token at the top, make it root-only (chmod 700), then add one line to /etc/pam.d/sshd; it needs curl and ps and runs as root
   * It replaces sshNotify-Gotify, which only reported interactive logins; retire that one so logins are not reported twice
 * Examples:
 
