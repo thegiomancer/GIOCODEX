@@ -148,6 +148,20 @@ Different schools of Giomancy have their own sections.
           sudo HSCA_DRY_RUN=1 HSCA_BUSY_PCT=0 HSCA_BUSY_MINUTES=1 /srv/scripts/HighSustCPUAlert-Gotify.sh
           * * * * * root /srv/scripts/HighSustCPUAlert-Gotify.sh
 
+### [SusMon-Gotify](Bash/SusMon-Gotify.sh)
+* This is a Bash script which sends a Gotify notification when something changes on a Linux web server that could mean an intruder or a risky change
+  * Every run it takes a snapshot and compares it with the previous run: accounts with a login shell or uid 0, members of admin groups (sudo, docker, adm and others), SSH keys allowed to log in, SSH and PAM settings, WordPress administrators, PHP files in upload folders, backup/dump/archive/config copies left in web roots, every WordPress PHP file (core, plugins, themes), cron files, systemd services and timers, listening ports and Docker containers
+  * Any difference is sent once as a short diff (changed WordPress files are listed as new, changed or removed), and the full diff is kept in /var/lib/susmon/history
+  * The snapshot holds names, fingerprints and hashes only, no file contents or secrets; changes made on purpose, such as a WordPress update, are reported too, so the title says "check it was you"
+  * Set the Gotify base URL, app token, web roots, WordPress folder and (optionally) the WordPress database at the top, and make it root-only (chmod 700); it needs curl, ssh-keygen, ss and logger, and uses mariadb and docker when present
+  * Run it every hour as root from a systemd timer (example units in the script header; set SuccessExitStatus=1, because exit 1 means an alert was sent) or from cron; the first run only records a starting point
+  * SUSMON_DRY_RUN=1 prints the message instead of sending it, working on a copy of the state so the real alerts are not affected
+* Examples:
+
+          sudo /srv/scripts/SusMon-Gotify.sh
+          sudo SUSMON_DRY_RUN=1 /srv/scripts/SusMon-Gotify.sh
+          0 * * * * root /srv/scripts/SusMon-Gotify.sh
+
 <br>
 
 ## [Section 4: JavaScript](JavaScript)  
