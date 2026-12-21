@@ -48,8 +48,8 @@ GOTIFY_URL="notify.domain.com"
 #Gotify token:
 GOTIFY_TOKEN="H4HG0771M"
 
-#Mount path of the btrfs pool to watch (on Unraid a pool named cache is /mnt/cache):
-POOL="/mnt/cache"
+#Mount path of the btrfs pool to watch (on Unraid a pool is mounted at /mnt/<pool name>):
+POOL="/mnt/poolnamegoeshere"
 #Hours between runs; events newer than this are reported, so keep it the same as the schedule:
 WINDOW_HOURS=8
 #Alert when the last scrub or the last parity check is older than this many days (182 is about 6 months):
