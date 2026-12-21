@@ -83,16 +83,16 @@ Different schools of Giomancy have their own sections.
   * It alerts when the GPU stops answering (nvidia-smi fails or lists no GPU)
   * It reports new NVIDIA driver error lines from the kernel log (Xid codes, "fallen off the bus") with the time each happened, and flags memory related Xids (for example 48 double bit ECC error, 63 a memory row swapped to a spare row, 64 that swap failed) with their own title
   * It reports the ECC error, remapped row (spare memory) and retired page counters on every run while any is above 0, or a pending/failed remap flag
-  * It saves nothing: each run reports the driver errors of the last WINDOW_HOURS (24 by default), so the schedule must match WINDOW_HOURS, the same way as btrfsPoolMonitor-Gotify
+  * It saves nothing: each run reports the driver errors of the last WINDOW_HOURS (8 by default), so the schedule must match WINDOW_HOURS, the same way as btrfsPoolMonitor-Gotify
   * It stays silent when nothing is found
   * The header records why ECC was left off on the card it was written for, what that gives up, and how to turn ECC on or off
   * Set the Gotify base URL and app token at the top; it needs nvidia-smi, curl, GNU date, grep and gawk or mawk, and runs as root
-  * Run it once a day (cron or the Unraid User Scripts plugin with the custom schedule below); if the schedule changes, change WINDOW_HOURS to match
+  * Run it every 8 hours (cron or the Unraid User Scripts plugin with the custom schedule below); once a day also works with WINDOW_HOURS=24 and a daily schedule such as 0 7 * * *
 * Examples:
 
           sudo bash gpuHealthMonitor-Gotify.sh
           GHM_DRY_RUN=1 bash gpuHealthMonitor-Gotify.sh
-          0 7 * * * root /home/user/gpuHealthMonitor-Gotify.sh
+          0 */8 * * * root /home/user/gpuHealthMonitor-Gotify.sh
 
 ### [paseoLaunchHotkeyScript](Bash/paseoLaunchHotkeyScript.sh)
 * This is a Bash script which lets one key toggle the Paseo desktop app on KDE Plasma 5 (X11), the way a drop-down terminal like Yakuake works

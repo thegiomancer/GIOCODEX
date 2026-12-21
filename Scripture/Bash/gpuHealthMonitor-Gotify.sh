@@ -16,8 +16,8 @@
   #171/172 DRAM/SRAM detail.
 #It is silent when there are no problems and no events.
 #The script is designed to be ran as root every WINDOW_HOURS hours, for example from cron or the Unraid User Scripts plugin with the custom
-#schedule "0 7 * * *" for WINDOW_HOURS=24 (or "0 */8 * * *" for WINDOW_HOURS=8). If the schedule and WINDOW_HOURS differ, events are missed
-#or reported twice. It saves nothing between runs, so it can also be ran by hand at any time; a run by hand shows the last WINDOW_HOURS too,
+#schedule "0 */8 * * *" for WINDOW_HOURS=8 (the same as btrfsPoolMonitor-Gotify). Once a day also works: set WINDOW_HOURS=24 and the
+#schedule "0 7 * * *" (or any fixed daily time). If the schedule and WINDOW_HOURS differ, events are missed or reported twice. It saves nothing between runs, so it can also be ran by hand at any time; a run by hand shows the last WINDOW_HOURS too,
 #so its events show again on the next scheduled run. A run that starts a little late or a reboot can repeat or miss a few events, and a
 #notification that cannot be sent is not sent again; that is accepted to avoid storing any state.
 #It needs nvidia-smi (NVIDIA driver), curl, GNU date, grep and an awk with mktime and strftime (gawk or mawk).
@@ -65,8 +65,9 @@ GOTIFY_URL="notify.domain.com"
 #Gotify token:
 GOTIFY_TOKEN="H4HG0771M"
 
-#Hours between runs; kernel log lines newer than this are reported, so keep it the same as the schedule:
-WINDOW_HOURS=24
+#Hours between runs; kernel log lines newer than this are reported, so keep it the same as the schedule (8 = "0 */8 * * *",
+#24 = once a day, for example "0 7 * * *"):
+WINDOW_HOURS=8
 #The nvidia-smi command:
 NVSMI="${GHM_NVSMI:-nvidia-smi}"
 #Kernel log files to search:
