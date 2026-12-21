@@ -2,23 +2,32 @@
 #=================================================================================================================================================
 #gpuHealthMonitor-Gotify.sh
 #=================================================================================================================================================
-#This bash script was designed to watch an NVIDIA GPU on Linux for hardware and driver trouble and send a Gotify notification so manual review
-#of logs would not be needed. NVIDIA cards have no smartctl, so it checks the next best things:
- #The GPU disappearing or the driver not answering (nvidia-smi -L fails or lists no GPU).
- #New driver error lines in the kernel log ("NVRM: Xid ...", "fallen off the bus", "RmInitAdapter failed"). Each line is reported once.
- #Memory related Xid codes get their own title: 48 double bit ECC error, 63 a memory row was swapped to a spare row, 64 that swap failed,
- #92 high single bit ECC error rate, 94/95 contained/uncontained memory error, 140 ECC unrecovered error, 171/172 DRAM/SRAM detail.
- #Any increase in the ECC error, Remapped Rows (rows swapped to spare memory) or Retired Pages counters, or a Pending/Failure/Repair flag.
-#It is silent when nothing new is found. It keeps two small state files in /tmp (nothing on disk across reboots) so that "new" means new. The saved state is only updated after Gotify accepts the notification, so a finding is sent again on
-#the next run if sending fails.
-#The script is designed to be ran as root once a day, for example from cron or the Unraid User Scripts plugin ("Scheduled Daily").
-#It needs nvidia-smi (NVIDIA driver), curl, sha256sum, awk and grep.
+#This bash script was designed to watch an NVIDIA GPU on Linux (for example in an Unraid server) for hardware and driver trouble and send a
+#Gotify notification so manual review of logs would not be needed. NVIDIA cards have no smartctl, so it checks the next best things.
+#Every run it checks:
+ #Problems, sent on every run for as long as they last:
+  #The GPU disappeared or the driver does not answer (nvidia-smi -L fails or lists no GPU).
+  #An ECC error, Remapped Rows (memory rows swapped to spare rows) or Retired Pages counter above 0, or a Pending, Failure, Threshold
+  #Exceeded or Repair Pending flag set to Yes. These are lifetime counters kept by the card, so they are read fresh every run.
+ #Events in the last WINDOW_HOURS, each with the time it happened:
+  #NVIDIA driver error lines in the kernel log ("NVRM: Xid ...", "fallen off the bus", "RmInitAdapter failed"), first MAX_LINES lines.
+  #Memory related Xid codes put "GPU MEMORY ERROR" in the title: 48 double bit ECC error, 63 a memory row was swapped to a spare row,
+  #64 that swap failed, 92 high single bit ECC error rate, 94/95 contained/uncontained memory error, 140 ECC unrecovered error,
+  #171/172 DRAM/SRAM detail.
+#It is silent when there are no problems and no events.
+#The script is designed to be ran as root every WINDOW_HOURS hours, for example from cron or the Unraid User Scripts plugin with the custom
+#schedule "0 7 * * *" for WINDOW_HOURS=24 (or "0 */8 * * *" for WINDOW_HOURS=8). If the schedule and WINDOW_HOURS differ, events are missed
+#or reported twice. It saves nothing between runs, so it can also be ran by hand at any time; a run by hand shows the last WINDOW_HOURS too,
+#so its events show again on the next scheduled run. A run that starts a little late or a reboot can repeat or miss a few events, and a
+#notification that cannot be sent is not sent again; that is accepted to avoid storing any state.
+#It needs nvidia-smi (NVIDIA driver), curl, GNU date, grep and an awk with mktime and strftime (gawk or mawk).
 #The notifications:
- #Title:   <hostname> GPU health: new findings | GPU MEMORY ERROR (Xid n) | GPU MEMORY COUNTERS CHANGED | GPU NOT RESPONDING
- #Message: the GPU name, the new kernel log lines (first 25) and/or the counters that changed (old -> new), and the current ECC mode.
+ #Title:   <hostname> GPU health: GPU NOT RESPONDING | GPU MEMORY COUNTERS ABOVE 0 | GPU MEMORY ERROR (Xid n) | new driver errors
+ #Message: the GPU name, the problems, the kernel log lines of the last WINDOW_HOURS with their times, and the current ECC mode.
+#Exit status: 0 nothing found, 1 problems or events were found and sent, 2 the notification could not be sent.
 #Limits: with ECC off the card cannot detect memory bit flips, so the ECC counters stay N/A and rows are never remapped; only symptoms
-#(driver errors, crashes, the GPU dropping out) can be seen. Kernel logs start fresh at reboot, so a line followed by a reboot before the
-#daily run is missed.
+#(driver errors, crashes, the GPU dropping out) can be seen. Kernel log lines are read from SYSLOG_FILES; on Unraid those are in RAM and start
+#fresh at every reboot, so lines between the last run and a reboot are missed.
 #
 #ECC decision (2026-12-19): ECC was left OFF on the GPU this script was written for (RTX 4000 Ada, 20 GB GDDR6), and this script is the
 #mitigation. Recorded here so the reasoning travels with the script:
@@ -42,11 +51,10 @@
  #Nothing in this script needs to change when ECC is turned on: the counter checks then report real numbers.
 #
 #Testing options, set as environment variables (not needed for normal use):
- #GHM_DATA_DIR=<folder>     Keep the state files in another folder.
  #GHM_NVSMI=<command>       Run another nvidia-smi command, for example a script that prints saved nvidia-smi output.
  #GHM_SYSLOG="<files>"      Read other kernel log files (space separated).
  #GHM_GOTIFY_BASE=<url>     Send to another Gotify base URL including the scheme, for example a local mock server.
- #GHM_DRY_RUN=1             Print the notifications instead of sending them.
+ #GHM_DRY_RUN=1             Print the notification instead of sending it.
 #=================================================================================================================================================
 
 #=================================================================================================================================================
@@ -57,38 +65,32 @@ GOTIFY_URL="notify.domain.com"
 #Gotify token:
 GOTIFY_TOKEN="H4HG0771M"
 
-#Folder for the small state files (lines already reported, last counter values). It only needs to live until the next reboot,
-#because the kernel log starts fresh at reboot too, so the default is /tmp (RAM on Unraid and on most current Linux systems).
-#After a reboot, a card counter that is already above 0 is reported once more, which doubles as a reminder:
-DATA_DIR="${GHM_DATA_DIR:-/tmp/gpuhealthmon}"
+#Hours between runs; kernel log lines newer than this are reported, so keep it the same as the schedule:
+WINDOW_HOURS=24
 #The nvidia-smi command:
 NVSMI="${GHM_NVSMI:-nvidia-smi}"
 #Kernel log files to search:
 SYSLOG_FILES="${GHM_SYSLOG:-/var/log/syslog /var/log/syslog.1}"
+#Most kernel log lines shown in one notification:
+MAX_LINES=25
 #Gotify base URL with scheme (testing override):
 GOTIFY_BASE="${GHM_GOTIFY_BASE:-https://${GOTIFY_URL}}"
-#Print the notifications instead of sending them when set to 1:
+#Print the notification instead of sending it when set to 1:
 DRY_RUN="${GHM_DRY_RUN:-0}"
 
 #Hostname of this computer, shown in the notification title:
 HOST_NAME="${HOSTNAME:-$(uname -n)}"
-#Most kernel log lines shown in one notification:
-MAX_LINES=25
 #Xid codes that are about GPU memory (NVIDIA Xid catalog):
 MEM_XIDS=" 48 63 64 92 94 95 140 171 172 "
 #Kernel log lines worth reporting:
 PATTERN='NVRM: Xid|fallen off the bus|RmInitAdapter failed|NVRM: GPU at PCI:.*(lost|fail)'
-
-SEEN_FILE="$DATA_DIR/seen-lines.sha256"
-COUNTERS_FILE="$DATA_DIR/counters.last"
-FINDINGS=""
-NEW_LINES=""
-NEW_HASHES=""
+NOW=$(date +%s)
+SINCE=$(( NOW - WINDOW_HOURS * 3600 ))
+PROBLEMS=""
+EVENTS=""
 MEM_HIT=""
+TITLE=""
 PRIORITY=5
-TITLE="$HOST_NAME GPU health: new findings"
-mkdir -p "$DATA_DIR"
-touch "$SEEN_FILE" "$COUNTERS_FILE"
 
 #=================================================================================================================================================
 # Functions
@@ -111,45 +113,15 @@ GPU_LIST="$($NVSMI -L 2>&1)"
 if [ $? -ne 0 ] || ! echo "$GPU_LIST" | grep -q '^GPU '; then
     send_gotify "$HOST_NAME GPU health: GPU NOT RESPONDING" "nvidia-smi -L failed or listed no GPU:
 $GPU_LIST
-Check the NVIDIA driver and the kernel log (dmesg | grep -i nvrm)." 9 || echo "The failure notification could not be sent to Gotify." >&2
+Check the NVIDIA driver and the kernel log (dmesg | grep -i nvrm)." 9 || { echo "gpuHealthMonitor: the notification could not be sent to Gotify." >&2; exit 2; }
     exit 1
 fi
 
 #=================================================================================================================================================
-# 2. New GPU driver errors in the kernel log (each line reported once)
-#=================================================================================================================================================
-for f in $SYSLOG_FILES; do
-    [ -r "$f" ] || continue
-    while IFS= read -r line; do
-        h="$(printf '%s' "$line" | sha256sum | cut -d' ' -f1)"
-        grep -q "^$h$" "$SEEN_FILE" && continue
-        NEW_HASHES="$NEW_HASHES$h
-"
-        NEW_LINES="$NEW_LINES$line
-"
-    done < <(grep -E "$PATTERN" "$f")
-done
-if [ -n "$NEW_LINES" ]; then
-    for x in $(printf '%s' "$NEW_LINES" | grep -oE 'Xid \(PCI:[^)]*\): [0-9]+' | grep -oE '[0-9]+$' | sort -u); do
-        case "$MEM_XIDS" in *" $x "*) MEM_HIT="$MEM_HIT $x";; esac
-    done
-    COUNT=$(printf '%s' "$NEW_LINES" | grep -c .)
-    if [ -n "$MEM_HIT" ]; then
-        TITLE="$HOST_NAME GPU health: GPU MEMORY ERROR (Xid$MEM_HIT)"; PRIORITY=9
-    else
-        PRIORITY=7
-    fi
-    FINDINGS="$FINDINGS
-New kernel log lines ($COUNT, first $MAX_LINES shown):
-$(printf '%s' "$NEW_LINES" | head -n $MAX_LINES)
-"
-fi
-
-#=================================================================================================================================================
-# 3. Memory error, row remap and retired page counters (N/A while ECC is off)
+# 2. Memory error, row remap and retired page counters (lifetime counters kept by the card; N/A while ECC is off)
 #=================================================================================================================================================
 #Flatten nvidia-smi -q output into "Section/Sub/Key=Value" lines, skipping the bank histogram:
-NOW="$($NVSMI -q -d ECC,ROW_REMAPPER,PAGE_RETIREMENT 2>/dev/null | awk '
+COUNTERS="$($NVSMI -q -d ECC,ROW_REMAPPER,PAGE_RETIREMENT 2>/dev/null | awk '
     /Bank Remap Availability Histogram/ { skip = 1; next }
     { match($0, /^ */); ind = RLENGTH }
     skip && ind <= hind { skip = 0 }
@@ -164,48 +136,63 @@ NOW="$($NVSMI -q -d ECC,ROW_REMAPPER,PAGE_RETIREMENT 2>/dev/null | awk '
         for (i in sec) if (i + 0 > ind) delete sec[i]
         if (s ~ /Histogram/) { skip = 1; hind = ind } }
 ')"
-COUNTER_HITS=""
 while IFS= read -r kv; do
     [ -z "$kv" ] && continue
     k="${kv%%=*}"; v="${kv#*=}"
     #Only the error, remap and retirement sections count (not "Attached GPUs" and the like):
     case "$k" in "ECC Errors/"*|"Remapped Rows"*|"Retired Pages"*) ;; *) continue;; esac
-    old="$(grep -F "$k=" "$COUNTERS_FILE" | head -n1)"; old="${old#*=}"
-    #Numbers: report any increase (first run: anything above 0):
-    if [[ "$v" =~ ^[0-9]+$ ]]; then
-        [[ "$old" =~ ^[0-9]+$ ]] || old=0
-        [ "$v" -gt "$old" ] && COUNTER_HITS="$COUNTER_HITS$k: $old -> $v
+    if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ]; then PROBLEMS="$PROBLEMS$k: $v
 "
-    #Flags: Pending, Failure, Threshold Exceeded, Repair Pending turned Yes:
-    elif [ "$v" = "Yes" ] && [ "$old" != "Yes" ]; then
-        COUNTER_HITS="$COUNTER_HITS$k: Yes
+    elif [ "$v" = "Yes" ]; then PROBLEMS="$PROBLEMS$k: Yes
 "
     fi
-done <<< "$NOW"
-if [ -n "$COUNTER_HITS" ]; then
-    [ -z "$MEM_HIT" ] && TITLE="$HOST_NAME GPU health: GPU MEMORY COUNTERS CHANGED"
-    PRIORITY=9
-    FINDINGS="$FINDINGS
-Memory error / row remap / retired page counters (Remapped Rows = rows swapped to spare memory):
-$COUNTER_HITS"
-fi
+done <<< "$COUNTERS"
 
 #=================================================================================================================================================
-# 4. Report (silent when nothing new), then save the state
+# 3. Kernel log: NVIDIA driver errors in the last WINDOW_HOURS
 #=================================================================================================================================================
-if [ -n "$FINDINGS" ]; then
-    MESSAGE="$(echo "$GPU_LIST" | head -n1)$FINDINGS
+#Lines look like "Dec 19 16:59:48 Tower kernel: NVRM: Xid (PCI:0000:01:00): 79, ..." or, with ISO timestamps, "2026-12-19T16:59:48.123-05:00 ...".
+#Each line is printed as "YYYY-MM-DD HH:MM:SS <message>" when it is newer than SINCE; a "Dec 31" line read on Jan 1 belongs to last year:
+EVENTS="$(for f in $SYSLOG_FILES; do [ -r "$f" ] && grep -hE "$PATTERN" "$f"; done | awk -v now="$NOW" -v since="$SINCE" -v year="$(date +%Y)" '
+    BEGIN { split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", m, " "); for (i = 1; i <= 12; i++) mon[m[i]] = i }
+    {
+        if ($1 ~ /^[0-9][0-9][0-9][0-9]-/) {
+            t = substr($1, 1, 19); gsub(/[-T:]/, " ", t); e = mktime(t)
+        } else {
+            split($3, c, ":"); e = mktime(year " " mon[$1] " " $2 " " c[1] " " c[2] " " c[3])
+            if (e > now + 3600) e = mktime((year - 1) " " mon[$1] " " $2 " " c[1] " " c[2] " " c[3])
+        }
+        k = index($0, "kernel: "); msg = (k ? substr($0, k + 8) : $0)
+        if (e >= since) print strftime("%Y-%m-%d %H:%M:%S", e) " " msg
+    }' | sort -s -k1,2 | uniq)"
+for x in $(printf '%s' "$EVENTS" | grep -oE 'Xid \(PCI:[^)]*\): [0-9]+' | grep -oE '[0-9]+$' | sort -u); do
+    case "$MEM_XIDS" in *" $x "*) MEM_HIT="$MEM_HIT $x";; esac
+done
+
+#=================================================================================================================================================
+# 4. Report (silent when nothing is found; nothing is saved)
+#=================================================================================================================================================
+[ -z "$PROBLEMS" ] && [ -z "$EVENTS" ] && { echo "gpuHealthMonitor: OK, nothing found ($GPU_LIST)"; exit 0; }
+if [ -n "$MEM_HIT" ]; then TITLE="$HOST_NAME GPU health: GPU MEMORY ERROR (Xid$MEM_HIT)"; PRIORITY=9
+elif [ -n "$PROBLEMS" ]; then TITLE="$HOST_NAME GPU health: GPU MEMORY COUNTERS ABOVE 0"; PRIORITY=9
+else TITLE="$HOST_NAME GPU health: new driver errors"; PRIORITY=7
+fi
+MESSAGE="$(echo "$GPU_LIST" | head -n1)"
+[ -n "$PROBLEMS" ] && MESSAGE="$MESSAGE
+
+Memory error / row remap / retired page counters above 0 (Remapped Rows = rows swapped to spare memory; lifetime values, shown every run):
+$PROBLEMS"
+[ -n "$EVENTS" ] && MESSAGE="$MESSAGE
+
+Kernel log, last ${WINDOW_HOURS} hours ($(printf '%s\n' "$EVENTS" | grep -c .) lines, first $MAX_LINES shown):
+$(printf '%s\n' "$EVENTS" | head -n $MAX_LINES)"
+MESSAGE="$MESSAGE
+
 ECC mode: $($NVSMI --query-gpu=ecc.mode.current --format=csv,noheader 2>/dev/null || echo unknown)
 Details: nvidia-smi -q -d ECC,ROW_REMAPPER ; grep NVRM /var/log/syslog"
-    if ! send_gotify "$TITLE" "$MESSAGE" "$PRIORITY"; then
-        echo "gpuHealthMonitor: the notification could not be sent to Gotify. Nothing was saved, so it will be sent again next run:$FINDINGS" >&2
-        exit 2
-    fi
-    echo "gpuHealthMonitor: findings sent"
-else
-    echo "gpuHealthMonitor: OK, nothing new ($GPU_LIST)"
+if ! send_gotify "$TITLE" "$MESSAGE" "$PRIORITY"; then
+    echo "gpuHealthMonitor: the notification could not be sent to Gotify." >&2
+    exit 2
 fi
-#A dry run saves nothing, so the same findings show again on the next real run:
-[ "$DRY_RUN" = "1" ] && exit 0
-printf '%s' "$NEW_HASHES" >> "$SEEN_FILE"
-printf '%s\n' "$NOW" > "$COUNTERS_FILE"
+echo "gpuHealthMonitor: findings sent"
+exit 1

@@ -82,15 +82,16 @@ Different schools of Giomancy have their own sections.
 * This is a Bash script which watches an NVIDIA GPU on Linux for hardware and driver trouble and sends a Gotify notification when something new shows up, since NVIDIA cards have no smartctl
   * It alerts when the GPU stops answering (nvidia-smi fails or lists no GPU)
   * It reports new NVIDIA driver error lines from the kernel log (Xid codes, "fallen off the bus"), each line once, and flags memory related Xids (for example 48 double bit ECC error, 63 a memory row swapped to a spare row, 64 that swap failed) with their own title
-  * It reports any increase in the ECC error, remapped row (spare memory) and retired page counters, or a pending/failed remap flag
-  * It stays silent when nothing is new, and only saves its state after Gotify accepts the notification, so a missed notification is sent again on the next run
+  * It reports the ECC error, remapped row (spare memory) and retired page counters on every run while any is above 0, or a pending/failed remap flag
+  * It saves nothing: each run reports the driver errors of the last WINDOW_HOURS (24 by default), so the schedule must match WINDOW_HOURS, the same way as btrfsPoolMonitor-Gotify
+  * It stays silent when nothing is found
   * The header records why ECC was left off on the card it was written for, what that gives up, and how to turn ECC on or off
-  * It needs nvidia-smi, curl, sha256sum, awk and grep, runs as root, is meant to run once a day (cron or the Unraid User Scripts plugin), and keeps its two small state files in /tmp only
+  * It needs nvidia-smi, curl, sha256sum, awk and grep, runs as root, and is meant to run every WINDOW_HOURS hours (cron or the Unraid User Scripts plugin)
 * Examples:
 
           sudo bash gpuHealthMonitor-Gotify.sh
           GHM_DRY_RUN=1 bash gpuHealthMonitor-Gotify.sh
-          0 7 * * * root /home/user/gpuHealthMonitor-Gotify.sh
+          0 7 * * * root /home/user/gpuHealthMonitor-Gotify.sh     (WINDOW_HOURS=24)
 
 ### [paseoLaunchHotkeyScript](Bash/paseoLaunchHotkeyScript.sh)
 * This is a Bash script which lets one key toggle the Paseo desktop app on KDE Plasma 5 (X11), the way a drop-down terminal like Yakuake works
