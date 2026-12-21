@@ -136,6 +136,20 @@ Different schools of Giomancy have their own sections.
           BPM_DRY_RUN=1 bash btrfsPoolMonitor-Gotify.sh
           0 */8 * * * root /home/user/btrfsPoolMonitor-Gotify.sh
 
+### [HighSustCPUAlert-Gotify](Bash/HighSustCPUAlert-Gotify.sh)
+* This is a Bash script which sends a Gotify notification when a Linux host's CPU stays busy for several minutes in a row, and one more when it is back to normal, so an overload can be looked at while it is still happening
+  * Every run it measures how busy the CPU was since the previous run from /proc/stat; steal time counts as busy, because a throttled shared-core cloud VM is exactly when sites slow down
+  * It alerts after 5 runs in a row at or above 90% (both set at the top), repeats at most every 30 minutes while it stays busy, and sends one "back to normal" message when it drops
+  * The alert lists the load, available memory, swap in use and the top 5 processes by CPU
+  * Set the Gotify base URL and app token at the top and make it root-only (chmod 700); it needs curl, procps and logger, keeps its state in /var/lib/highsustcpualert, and sends the token in a header so it never shows in the process list
+  * Run it every minute as root from a systemd timer (example units in the script header; set SuccessExitStatus=1, because exit 1 means an alert was sent) or from cron
+  * HSCA_DRY_RUN=1 prints the message instead of sending it, working on a copy of the state so the real alerts are not affected; HSCA_BUSY_PCT=0 HSCA_BUSY_MINUTES=1 makes the second run alert, for a test
+* Examples:
+
+          sudo /srv/scripts/HighSustCPUAlert-Gotify.sh
+          sudo HSCA_DRY_RUN=1 HSCA_BUSY_PCT=0 HSCA_BUSY_MINUTES=1 /srv/scripts/HighSustCPUAlert-Gotify.sh
+          * * * * * root /srv/scripts/HighSustCPUAlert-Gotify.sh
+
 <br>
 
 ## [Section 4: JavaScript](JavaScript)  
