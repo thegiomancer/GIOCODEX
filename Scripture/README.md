@@ -120,6 +120,20 @@ Different schools of Giomancy have their own sections.
           session optional pam_exec.so quiet /srv/scripts/PAMLoginNotifier-Gotify.sh
           sudo PAM_SERVICE=sshd PAM_TYPE=open_session PAM_USER=test PAM_RHOST=192.0.2.1 /srv/scripts/PAMLoginNotifier-Gotify.sh
 
+### [btrfsPoolMonitor-Gotify](Bash/btrfsPoolMonitor-Gotify.sh)
+* This is a Bash script which watches a btrfs pool on Unraid (or any Linux host) and sends a Gotify notification about pool errors and when a scrub or balance finishes, since Unraid only notifies about the array and parity checks
+  * On every run it reports problems for as long as they last: a missing pool device, device error counters above 0, a last scrub that could not fix errors or did not finish, a paused or failed balance, and a last scrub or parity check older than 6 months
+  * It also reports what happened since the last run, each with its time: a scrub that finished (with its duration and what it found and fixed), a balance that started, finished, paused or was canceled, and BTRFS errors in the kernel log such as "csum failed" and "parent transid verify failed", counted by kind with the first lines
+  * It is silent when there is nothing to report and sends every message with the Gotify app's default priority
+  * Set the Gotify base URL, app token and the pool's mount path at the top; it needs btrfs-progs, curl, GNU date and gawk or mawk, and runs as root
+  * Run it every 8 hours (cron or the Unraid User Scripts plugin with the custom schedule below); if the schedule changes, change WINDOW_HOURS to match
+  * It saves nothing between runs (no state files), so it can also be ran by hand at any time; it then shows the last 8 hours too
+* Examples:
+
+          sudo bash btrfsPoolMonitor-Gotify.sh
+          BPM_DRY_RUN=1 bash btrfsPoolMonitor-Gotify.sh
+          0 */8 * * * root /home/user/btrfsPoolMonitor-Gotify.sh
+
 <br>
 
 ## [Section 4: JavaScript](JavaScript)  
