@@ -79,14 +79,15 @@ Different schools of Giomancy have their own sections.
           0 12 * * * /home/user/jiuweihui.sh > "/home/user/Backups/Firefox/Firefox Tab Backups/debug.log" 2>&1
 
 ### [gpuHealthMonitor-Gotify](Bash/gpuHealthMonitor-Gotify.sh)
-* This is a Bash script which watches an NVIDIA GPU on Linux for hardware and driver trouble and sends a Gotify notification when something new shows up, since NVIDIA cards have no smartctl
-  * It alerts when the GPU stops answering (nvidia-smi fails or lists no GPU)
-  * It reports new NVIDIA driver error lines from the kernel log (Xid codes, "fallen off the bus") with the time each happened, and flags memory related Xids (for example 48 double bit ECC error, 63 a memory row swapped to a spare row, 64 that swap failed) with their own title
-  * It reports the ECC error, remapped row (spare memory) and retired page counters on every run while any is above 0, or a pending/failed remap flag
+* This is a Bash script which watches an NVIDIA or AMD GPU on Linux for hardware and driver trouble and sends a Gotify notification when something shows up, since GPUs have no smartctl
+  * It finds the GPUs itself on the PCI bus (GPU_VENDOR="auto"), so the same script keeps working when an NVIDIA card is swapped for an AMD one or back
+  * It alerts when a GPU stops answering: none found on the PCI bus, one that has fallen off the bus, nvidia-smi failing, or an AMD card that is not running on the amdgpu driver
+  * It reports new driver error lines from the kernel log with the time each happened: NVIDIA Xid codes and "fallen off the bus", and amdgpu ring timeouts, GPU resets, "device wedged", page faults and RAS errors; memory related ones (for example Xid 48, 63, 64 or an amdgpu "umc block" error) get their own title
+  * It reports the memory error counters on every run while any is above 0: NVIDIA ECC, remapped row and retired page counters, and AMD RAS error counters and retired VRAM pages where the driver offers them
   * It saves nothing: each run reports the driver errors of the last WINDOW_HOURS (8 by default), so the schedule must match WINDOW_HOURS, the same way as btrfsPoolMonitor-Gotify
-  * It stays silent when nothing is found
+  * It stays silent when nothing is found, except once a week: the scheduled run on Tuesday between 08:00 and 16:00 sends a "weekly OK" with each GPU's status and a count of the last 7 days of driver errors (WEEKLY_DAY and WEEKLY_HOUR change it, WEEKLY_DAY="" turns it off)
   * The header records why ECC was left off on the card it was written for, what that gives up, and how to turn ECC on or off
-  * Set the Gotify base URL and app token at the top; it needs nvidia-smi, curl, GNU date, grep and gawk or mawk, and runs as root
+  * Set the Gotify base URL and app token at the top; it needs curl, GNU date, grep, sed, od and gawk or mawk, plus nvidia-smi for an NVIDIA card (an AMD card needs only the amdgpu driver, no ROCm tools), and runs as root
   * Run it every 8 hours (cron or the Unraid User Scripts plugin with the custom schedule below); once a day also works with WINDOW_HOURS=24 and a daily schedule such as 0 7 * * *
 * Examples:
 
