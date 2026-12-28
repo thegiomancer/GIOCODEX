@@ -17,7 +17,12 @@
   #BTRFS errors and warnings in the kernel log, for example "csum failed", "parent transid verify failed", "bdev /dev/sdX errs: ... corrupt N"
   #and "read error corrected", counted by kind with the first MAX_LINES lines. These lines cover every btrfs filesystem on the host, not only
   #the pool (for example a docker.img or a btrfs array disk), and count as a problem for that run.
-#It is silent when there are no problems and no events.
+#It is silent when there are no problems and no events, except once a week (added 2026-12-28):
+ #The one scheduled run that starts on WEEKLY_DAY between WEEKLY_HOUR:00 and WINDOW_HOURS hours later (with "0 */8 * * *" and the defaults:
+ #Tuesday 08:00) sends a "weekly OK" notification when it finds no problems. It says how many BTRFS error lines and balance events the kernel
+ #log holds for the last WEEKLY_LOOKBACK_HOURS (already reported when they happened) and how far back that log reaches, plus the status
+ #summary. If that run finds problems, the normal ALERT is sent instead. No weekly OK in a week means that run did not happen or could not send.
+ #A run by hand inside that slot sends a weekly OK too. Set WEEKLY_DAY="" to turn the weekly OK off.
 #The script is designed to be ran as root every WINDOW_HOURS hours, for example from cron or the Unraid User Scripts plugin with the custom
 #schedule "0 */8 * * *" for WINDOW_HOURS=8. If the schedule and WINDOW_HOURS differ, events are missed or reported twice. It saves nothing
 #between runs, so it can also be ran by hand at any time; a run by hand shows the last WINDOW_HOURS too, so its events show again on the next
@@ -25,8 +30,9 @@
 #It needs btrfs-progs, curl, GNU date, grep, sed and an awk with mktime and strftime (gawk or mawk).
 #The notifications:
  #Title:   <hostname> Array+Pool Monitoring ALERT (N problem(s)); <events> | <hostname> Array+Pool Monitoring: scrub finished, balance finished
+ #         | <hostname> Array+Pool Monitoring: weekly OK[; <events>]
  #Message: the problems, the events of the last WINDOW_HOURS with their times, and a status summary (last scrub, balance, last parity check).
-#Exit status: 0 no problems (events may have been sent), 1 problems were found and sent, 2 the notification could not be sent.
+#Exit status: 0 no problems (events or the weekly OK may have been sent), 1 problems were found and sent, 2 the notification could not be sent.
 #Limits: kernel log lines are read from SYSLOG_FILES. On Unraid those are in RAM and start fresh at every reboot, so log events between the
 #last run and a reboot are missed (the scrub result is not, because btrfs keeps it). The device error counters are lifetime counters: once the
 #cause is fixed (for example by a repair scrub that finished with Uncorrectable 0) clear them with "btrfs device stats -z <pool>", or they are
@@ -37,6 +43,8 @@
  #BPM_PARITY_LOG=<file>       Read another parity check history file ("" skips the parity check).
  #BPM_GOTIFY_BASE=<url>       Send to another Gotify base URL including the scheme, for example a local mock server.
  #BPM_DRY_RUN=1               Print the notification instead of sending it.
+ #BPM_NOW=<epoch seconds>     Pretend the run starts at this time (for testing the weekly slot).
+ #BPM_WEEKLY=1|0              Treat this run as the weekly run (1) or not (0), whatever the time.
  #A fake btrfs command can be tested by putting a folder with an executable named btrfs first in PATH.
 #=================================================================================================================================================
 
@@ -60,6 +68,12 @@ PARITY_LOG="${BPM_PARITY_LOG-/boot/config/parity-checks.log}"
 SYSLOG_FILES="${BPM_SYSLOG:-/var/log/syslog /var/log/syslog.1}"
 #Most kernel log lines shown in one notification:
 MAX_LINES=25
+#Weekly OK: day of the week (1 Monday ... 7 Sunday, as in date +%u; "" turns it off) and hour (0-23) where its slot starts. The slot is
+#WINDOW_HOURS long, so exactly one scheduled run falls in it:
+WEEKLY_DAY=2
+WEEKLY_HOUR=8
+#Hours of kernel log the weekly OK looks back over (168 = 7 days):
+WEEKLY_LOOKBACK_HOURS=168
 
 #Gotify base URL with scheme (testing override):
 GOTIFY_BASE="${BPM_GOTIFY_BASE:-https://${GOTIFY_URL}}"
@@ -67,9 +81,19 @@ GOTIFY_BASE="${BPM_GOTIFY_BASE:-https://${GOTIFY_URL}}"
 DRY_RUN="${BPM_DRY_RUN:-0}"
 #Hostname of this computer, shown in the notification title:
 HOST_NAME="${HOSTNAME:-$(uname -n)}"
-NOW=$(date +%s)
+NOW="${BPM_NOW:-$(date +%s)}"
 SINCE=$(( NOW - WINDOW_HOURS * 3600 ))
 STALE_SECONDS=$(( STALE_DAYS * 86400 ))
+#Is this the weekly run? Seconds since Monday 00:00 now, minus where the slot starts, wrapped to one week, must be under WINDOW_HOURS:
+read -r DOW HH MM SS <<< "$(date -d "@$NOW" '+%u %H %M %S')"
+WEEKLY=0
+if [ -n "$WEEKLY_DAY" ] && [ $(( ( (DOW - 1) * 86400 + 10#$HH * 3600 + 10#$MM * 60 + 10#$SS - (WEEKLY_DAY - 1) * 86400 - WEEKLY_HOUR * 3600 + 604800 ) % 604800 )) -lt $(( WINDOW_HOURS * 3600 )) ]; then
+    WEEKLY=1
+fi
+WEEKLY="${BPM_WEEKLY:-$WEEKLY}"
+#The weekly run reads the kernel log further back, for its summary:
+LOOK_SINCE=$SINCE
+[ "$WEEKLY" = "1" ] && LOOK_SINCE=$(( NOW - WEEKLY_LOOKBACK_HOURS * 3600 ))
 PROBLEMS=()
 EVENTS=()
 EVENT_NAMES=()
@@ -170,8 +194,9 @@ fi
 # 5. Kernel log: balance events and BTRFS errors and warnings in the last WINDOW_HOURS
 #=================================================================================================================================================
 #Lines look like "Dec 19 16:59:48 Tower kernel: BTRFS error (device sdb1): ..." or, with ISO timestamps, "2026-12-19T16:59:48.123-05:00 Tower kernel: ...".
-#Each line is printed as "YYYY-MM-DD HH:MM:SS BTRFS ..." when it is newer than SINCE; a "Dec 31" line read on Jan 1 belongs to last year:
-KLOG="$(for f in $SYSLOG_FILES; do [ -r "$f" ] && grep -h 'kernel: BTRFS' "$f"; done | awk -v now="$NOW" -v since="$SINCE" -v year="$(date +%Y)" '
+#Each line is printed as "YYYY-MM-DD HH:MM:SS BTRFS ..." when it is newer than LOOK_SINCE (SINCE, or 7 days back on the weekly run); a "Dec 31"
+#line read on Jan 1 belongs to last year:
+KLOG_ALL="$(for f in $SYSLOG_FILES; do [ -r "$f" ] && grep -h 'kernel: BTRFS' "$f"; done | awk -v now="$NOW" -v since="$LOOK_SINCE" -v year="$(date -d "@$NOW" +%Y)" '
     BEGIN { split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", m, " "); for (i = 1; i <= 12; i++) mon[m[i]] = i }
     {
         if ($1 ~ /^[0-9][0-9][0-9][0-9]-/) {
@@ -182,6 +207,8 @@ KLOG="$(for f in $SYSLOG_FILES; do [ -r "$f" ] && grep -h 'kernel: BTRFS' "$f"; 
         }
         if (e >= since) print strftime("%Y-%m-%d %H:%M:%S", e) " " substr($0, index($0, "BTRFS"))
     }' | sort -s -k1,2)"
+#The lines of the last WINDOW_HOURS (the times sort as text):
+KLOG="$(awk -v s="$(fmt "$SINCE")" 'substr($0, 1, 19) >= s' <<< "$KLOG_ALL")"
 
 #Balance events (kernel messages "balance: start ...", "balance: resume ...", "balance: paused", "balance: canceled", "balance: ended with status: N"):
 while IFS= read -r line; do
@@ -234,19 +261,41 @@ if [ -n "$PARITY_LOG" ]; then
 fi
 
 #=================================================================================================================================================
-# 7. Report (silent when there are no problems and no events)
+# 7. Report (silent when there are no problems and no events, except the weekly OK)
 #=================================================================================================================================================
-[ ${#PROBLEMS[@]} -eq 0 ] && [ ${#EVENTS[@]} -eq 0 ] && exit 0
+[ ${#PROBLEMS[@]} -eq 0 ] && [ ${#EVENTS[@]} -eq 0 ] && [ "$WEEKLY" != "1" ] && exit 0
 
 NAMES="$(printf '%s\n' "${EVENT_NAMES[@]}" | awk 'NF && !seen[$0]++' | paste -sd, - | sed 's/,/, /g')"
 if [ ${#PROBLEMS[@]} -gt 0 ]; then
     TITLE="$HOST_NAME Array+Pool Monitoring ALERT (${#PROBLEMS[@]} problem(s))${NAMES:+; $NAMES}"
+elif [ "$WEEKLY" = "1" ]; then
+    TITLE="$HOST_NAME Array+Pool Monitoring: weekly OK${NAMES:+; $NAMES}"
 else
     TITLE="$HOST_NAME Array+Pool Monitoring: $NAMES"
 fi
 MESSAGE="Pool: $POOL"
 [ ${#PROBLEMS[@]} -gt 0 ] && MESSAGE+=$'\n\n'"PROBLEMS:"$'\n'"$(printf -- '- %s\n' "${PROBLEMS[@]}")"
 [ ${#EVENTS[@]} -gt 0 ] && MESSAGE+=$'\n\n'"In the last ${WINDOW_HOURS} hours:"$'\n'"$(printf -- '- %s\n' "${EVENTS[@]}" | sort)"
+if [ ${#PROBLEMS[@]} -eq 0 ] && [ "$WEEKLY" = "1" ]; then
+    #How far back the kernel log reaches (its oldest line; on Unraid the log starts at boot):
+    LOG_START=""
+    for f in $SYSLOG_FILES; do
+        [ -r "$f" ] || continue
+        first="$(head -n1 "$f")"
+        [ -n "$first" ] || continue
+        if [[ "$first" =~ ^[0-9]{4}- ]]; then t="${first:0:19}"; else t="${first:0:15}"; fi
+        e=$(date -d "$t" +%s 2>/dev/null) || continue
+        [ "$e" -gt $(( NOW + 3600 )) ] && e=$(date -d "$t last year" +%s)
+        [ -z "$LOG_START" ] || [ "$e" -lt "$LOG_START" ] && LOG_START=$e
+    done
+    if [ -z "$LOG_START" ]; then REACH="no kernel log lines found in ${SYSLOG_FILES}"
+    elif [ "$LOG_START" -gt "$LOOK_SINCE" ]; then REACH="the log only reaches back to $(fmt "$LOG_START")"
+    else REACH="the log covers all of it"
+    fi
+    W_ERR=$(grep -E 'BTRFS (emergency|alert|critical|error|warning)|read error corrected' <<< "$KLOG_ALL" | grep -cvE 'balance: (start|resume|paused|canceled|ended with status)')
+    W_BAL=$(grep -cE 'balance: (start|resume|paused|canceled|ended with status)' <<< "$KLOG_ALL")
+    MESSAGE+=$'\n\n'"Weekly check: no problems found now."$'\n'"Kernel log, last ${WEEKLY_LOOKBACK_HOURS} hours ($REACH): $W_ERR BTRFS error/warning lines, $W_BAL balance messages. Any of these were reported by the run that saw them."
+fi
 MESSAGE+=$'\n\n'"Status at $(fmt "$NOW"):"$'\n'"$(printf -- '- %s\n' "${STATUS[@]}")"
 
 if [ "$DRY_RUN" = "1" ]; then
